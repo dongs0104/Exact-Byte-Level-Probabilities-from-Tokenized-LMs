@@ -336,7 +336,7 @@ class BytePredLLM(BaseModel):
                     assert byte_check == last_byte
                     to_add = bytes([byte_check])
                 else:
-                    to_add = self.t_wrapper.id2token(tok_id).encode("utf-8")
+                    to_add = self.t_wrapper.token_to_bytes(self.t_wrapper.id2token(tok_id))
                 enc_to_add = prev_context_enc[len(div_enc) :] + [tok_id]
                 if not fast_mode:
                     assert (
@@ -372,9 +372,10 @@ class BytePredLLM(BaseModel):
         new_loc = -1
         for i in range(1, len(ctx_enc)):
             if (
-                self.t_wrapper.id2token(ctx_enc[i])[0] == self.t_wrapper.white_space
+                self.t_wrapper.id2token(ctx_enc[i])[0]
+                == self.t_wrapper.token_whitespace
                 and self.t_wrapper.id2token(ctx_enc[i - 1])[-1]
-                != self.t_wrapper.white_space
+                != self.t_wrapper.token_whitespace
             ):
                 new_loc = i
         new_div_enc = ctx_enc[:new_loc] if new_loc > 0 else div_enc
