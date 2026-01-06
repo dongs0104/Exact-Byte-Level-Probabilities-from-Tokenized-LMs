@@ -35,9 +35,11 @@ class ByteEnsemble:
                 models.append(BytePredLLM(path, device=f"cpu"))
         self.models = models
 
-        self.white_space = self.models[0].t_wrapper.white_space
-        for model in self.models:
-            assert model.t_wrapper.white_space == self.models[0].t_wrapper.white_space
+        whitespaces = {model.t_wrapper.white_space for model in self.models}
+        if len(whitespaces) == 1:
+            self.white_space = next(iter(whitespaces))
+        else:
+            self.white_space = None
 
     def prob_next_byte(
         self,
@@ -97,7 +99,6 @@ class ByteEnsemble:
         """
 
         # input string --> utf-8 bytes
-        input_str = input_str.replace(" ", self.white_space)
         inp_bytes = list(input_str.encode("utf-8"))
         sampler_state_list = None
         last_byte = None
