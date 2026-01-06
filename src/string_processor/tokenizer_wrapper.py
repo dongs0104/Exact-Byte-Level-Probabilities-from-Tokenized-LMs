@@ -5,8 +5,10 @@
 # LICENSE file in the root directory of this source tree.
 
 from transformers import AutoTokenizer
+from transformers.models.gpt2.tokenization_gpt2 import bytes_to_unicode
 from sentencepiece import SentencePieceProcessor
 import os
+import json
 import numpy as np
 import torch
 from .string_helper import *
@@ -45,47 +47,80 @@ class BaseTokenizer:
             pretrained_model_name_or_path, "tokenizer.model.v3"
         )
 
-        self.sp_model = SentencePieceProcessor()
+        self.sp_model = None
         self.sentence_piece = False
+        self.byte_level = False
+        self.byte_encoder = None
+        self.byte_decoder = None
+        self.token_whitespace = None
+
         if os.path.exists(sp_model_path_v3):
             print(f"Loading model from {sp_model_path_v3}")
+            self.sp_model = SentencePieceProcessor()
             self.sp_model.Load(sp_model_path_v3)
             self.white_space = "▁"
             self.sentence_piece = True
             self.white_space_id = self.token2id("▁")
         elif os.path.exists(sp_model_path_v1):
             print(f"Loading model from {sp_model_path_v1}")
+            self.sp_model = SentencePieceProcessor()
             self.sp_model.Load(sp_model_path_v1)
             self.white_space = "▁"
             self.sentence_piece = True
             self.white_space_id = self.token2id("▁")
         else:
-            raise FileNotFoundError(
-                "Neither tokenizer.model nor tokenizer.model.v3 was found in the specified directory. Only support sentencepiece."
-            )
+            # Non-sentencepiece tokenizers (e.g., ByteLevel BPE).
+            self.white_space = " "
+            self.white_space_id = None
 
         self._tokenizer_metadata()
-        self.add_prefix_space = self.is_add_dummy_prefix()
+        self.token_whitespace = self.white_space
+
+        if not self.sentence_piece:
+            self.byte_level = self._detect_bytelevel()
+            if self.byte_level:
+                self._init_bytelevel_mapping()
+                self.token_whitespace = self.byte_encoder[32]
+            self.add_prefix_space = self._get_add_prefix_space_fast()
+        else:
+            self.add_prefix_space = self.is_add_dummy_prefix()
 
     def _tokenizer_metadata(self):
         """
         Extract vocab details.
         """
-        autokenizer = AutoTokenizer.from_pretrained(self.name_or_path, legacy=False)
+        autokenizer = AutoTokenizer.from_pretrained(
+            self.name_or_path, legacy=False, use_fast=True
+        )
+        self.tokenizer = autokenizer
         try:
             self.add_bos_token = autokenizer.add_bos_token
-        except:
-            self.add_bos_token = self.sp_model._add_bos
+        except Exception:
+            if self.sentence_piece and self.sp_model is not None:
+                self.add_bos_token = self.sp_model._add_bos
+            else:
+                self.add_bos_token = False
         self.bos_token_id = autokenizer.bos_token_id
         self.eos_token_id = autokenizer.eos_token_id
         self.unknown_token_id = autokenizer.unk_token_id
+        self.special_token_ids = set(autokenizer.all_special_ids)
 
-        # get vocab size
-        self.vocab_size = self.sp_model.vocab_size()
         # token2id
-        self.vocab = autokenizer.vocab
+        self.vocab = autokenizer.get_vocab()
         # id2token
         self.inv_vocab = {v: k for k, v in self.vocab.items()}
+        # get vocab size
+        if self.sentence_piece and self.sp_model is not None:
+            self.vocab_size = self.sp_model.vocab_size()
+        else:
+            self.vocab_size = autokenizer.vocab_size
+            if self.vocab_size is None:
+                self.vocab_size = len(self.vocab)
+            # Include added tokens with ids beyond vocab_size (e.g., special tokens).
+            try:
+                self.vocab_size = max(self.vocab.values()) + 1
+            except ValueError:
+                pass
 
     def is_add_dummy_prefix(self):
         """
@@ -102,6 +137,67 @@ class BaseTokenizer:
 
         return False
 
+    def _detect_bytelevel(self):
+        """
+        Detect if the tokenizer uses ByteLevel BPE.
+        """
+        if self.sentence_piece:
+            return False
+
+        try:
+            decoder = self.tokenizer.backend_tokenizer.decoder
+            if decoder is not None and decoder.__class__.__name__ == "ByteLevel":
+                return True
+        except Exception:
+            pass
+
+        state = self._get_pretokenizer_state()
+        if state is None:
+            return False
+
+        if state.get("type") == "ByteLevel":
+            return True
+        if state.get("type") == "Sequence":
+            for p in state.get("pretokenizers", []):
+                if p.get("type") == "ByteLevel":
+                    return True
+        return False
+
+    def _get_pretokenizer_state(self):
+        try:
+            pretokenizer = self.tokenizer.backend_tokenizer.pre_tokenizer
+        except Exception:
+            return None
+        try:
+            state = pretokenizer.__getstate__()
+            if isinstance(state, (bytes, bytearray)):
+                state = state.decode("utf-8")
+            if isinstance(state, str):
+                return json.loads(state)
+            if isinstance(state, dict):
+                return state
+        except Exception:
+            return None
+        return None
+
+    def _get_add_prefix_space_fast(self):
+        if self.sentence_piece:
+            return False
+        state = self._get_pretokenizer_state()
+        if state is None:
+            return False
+        if state.get("type") == "ByteLevel":
+            return bool(state.get("add_prefix_space", False))
+        if state.get("type") == "Sequence":
+            for p in state.get("pretokenizers", []):
+                if p.get("type") == "ByteLevel":
+                    return bool(p.get("add_prefix_space", False))
+        return False
+
+    def _init_bytelevel_mapping(self):
+        self.byte_encoder = bytes_to_unicode()
+        self.byte_decoder = {v: k for k, v in self.byte_encoder.items()}
+
     def encode_str(self, inp_str, post_process=True):
         """
         String -> encodings, includes bos and dummy_prefix
@@ -115,7 +211,7 @@ class BaseTokenizer:
             if self.add_bos_token:
                 encs = [self.bos_token_id] + encs
         else:
-            encs = self.tokenizer.encode(inp_str)
+            encs = self.tokenizer.encode(inp_str, add_special_tokens=False)
 
             if not post_process:
                 if self.add_bos_token and encs[0] == self.bos_token_id:
@@ -134,8 +230,12 @@ class BaseTokenizer:
         """
         Encoding -> String, includes removing bos and dummy_prefix
         """
-
-        inp_str = self.sp_model.decode(inp_enc)
+        if self.sentence_piece:
+            inp_str = self.sp_model.decode(inp_enc)
+        else:
+            inp_str = self.tokenizer.decode(
+                inp_enc, skip_special_tokens=False, clean_up_tokenization_spaces=False
+            )
         return inp_str
 
     def id2token(self, token_id):
@@ -184,6 +284,9 @@ class BaseTokenizer:
         """
         if self.sentence_piece:
             return self.sp_model.IsByte(token_id)
+        if self.byte_level:
+            tok = self.id2token(token_id)
+            return len(tok) == 1 and tok in self.byte_decoder
         return False
 
     def is_control(self, token_id):
@@ -198,6 +301,7 @@ class BaseTokenizer:
         """
         if self.sentence_piece:
             return self.sp_model.IsControl(token_id)
+        return token_id in self.special_token_ids
 
     def is_unknown(self, token_id):
         """
@@ -212,7 +316,9 @@ class BaseTokenizer:
         if self.sentence_piece:
             return self.sp_model.IsUnknown(token_id)
         else:
-            return token_id == self.tokenizer.unk_token_id
+            if self.unknown_token_id is None:
+                return False
+            return token_id == self.unknown_token_id
 
     def is_unused(self, token_id):
         """
@@ -226,8 +332,16 @@ class BaseTokenizer:
         """
         if self.sentence_piece:
             return self.sp_model.IsUnused(token_id)
-        else:
-            return False
+        return False
+
+    def token_to_bytes(self, token):
+        """
+        Convert token string to bytes. For ByteLevel BPE, map
+        from byte-level unicode chars back to byte values.
+        """
+        if self.byte_level and self.byte_decoder is not None:
+            return bytes([self.byte_decoder[c] for c in token])
+        return token.encode("utf-8")
 
     def _cover_enc_check(self, potential_encs):
         """
@@ -260,6 +374,10 @@ class ByteTokenizer(BaseTokenizer):
         sum_prefix_idx: matrix (num_bytes x num_tokens) where 1.0 at position i,j indicates that byte i is a prefix of token j.
         """
         super().__init__(pretrained_model_name_or_path)
+        if not self.sentence_piece and not self.byte_level:
+            raise ValueError(
+                "Unsupported tokenizer type. Only SentencePiece or ByteLevel BPE tokenizers are supported."
+            )
 
         # get utf8trie, alphabet and cover tokens from vocab
         self.utf8trie = utf8trie()
@@ -309,7 +427,10 @@ class ByteTokenizer(BaseTokenizer):
             t = self.id2token(inp_encs[i])
             prev_t = self.id2token(inp_encs[i - 1])
 
-            if t[0] == self.white_space and prev_t[-1] != self.white_space:
+            if (
+                t[0] == self.token_whitespace
+                and prev_t[-1] != self.token_whitespace
+            ):
                 break_point = i
                 break
 
@@ -435,9 +556,7 @@ class ByteTokenizer(BaseTokenizer):
 
             if self.is_byte(tok_id):
                 # This is for the situation where the string ends with a byte
-                byte_rep_tok_id = int(
-                    self.id2token(tok_id)[1:-1], 0
-                )  # int(tok[1:-1], 0)
+                byte_rep_tok_id = self.map_id2byte[tok_id]
                 if len(byte_ids) == 1 and byte_ids[0] == byte_rep_tok_id:
                     list_toks.append(tok_id)
                 continue
@@ -450,7 +569,7 @@ class ByteTokenizer(BaseTokenizer):
             ):  # if the last token
                 continue
 
-            tok_bytes = tok.encode("utf-8")
+            tok_bytes = self.token_to_bytes(tok)
             if tok_bytes.startswith(bytes_rep):
                 list_toks.append(tok_id)
 
@@ -478,7 +597,7 @@ class ByteTokenizer(BaseTokenizer):
                 byte_list = byte_list + [byte_mapped]
                 continue
 
-            byte_list = byte_list + list(self.id2token(token_id).encode("utf-8"))
+            byte_list = byte_list + list(self.token_to_bytes(self.id2token(token_id)))
 
         return bytes(byte_list)
 
@@ -519,40 +638,57 @@ class ByteTokenizer(BaseTokenizer):
         rmap_alphabet = {}
 
         # Map bytes \x00 to \xFF
-        for i in range(self.vocab_size):
-            if self.is_byte(i):
-                piece = self.id2token(i)
-                base_10_id = int(piece[1:-1], 0)
-                fmap_alphabet[base_10_id] = {"vocab_index": i, "piece": piece}
-                rmap_alphabet[i] = base_10_id
+        if self.sentence_piece:
+            for i in range(self.vocab_size):
+                if self.is_byte(i):
+                    piece = self.id2token(i)
+                    base_10_id = int(piece[1:-1], 0)
+                    fmap_alphabet[base_10_id] = {"vocab_index": i, "piece": piece}
+                    rmap_alphabet[i] = base_10_id
+        else:
+            for byte_id in range(256):
+                piece = self.byte_encoder[byte_id]
+                tok_id = self.token2id(piece)
+                if tok_id is None or tok_id < 0:
+                    raise ValueError(
+                        f"Byte token for 0x{byte_id:02x} not found in vocab."
+                    )
+                fmap_alphabet[byte_id] = {"vocab_index": tok_id, "piece": piece}
+                rmap_alphabet[tok_id] = byte_id
 
         assert max(fmap_alphabet.keys()) == 255, "Warning! Bytes mapping exceeds 255."
 
         # Map unk, bos, eos
         default_special_tokens = [
-            self.bos_token_id,
-            self.eos_token_id,
-            self.unknown_token_id,
+            t
+            for t in (self.unknown_token_id, self.bos_token_id, self.eos_token_id)
+            if t is not None
         ]
-        fmap_alphabet[256] = {
-            "vocab_index": self.unknown_token_id,
-            "piece": self.id2token(self.unknown_token_id),
-        }
-        fmap_alphabet[257] = {
-            "vocab_index": self.bos_token_id,
-            "piece": self.id2token(self.bos_token_id),
-        }
-        fmap_alphabet[258] = {
-            "vocab_index": self.eos_token_id,
-            "piece": self.id2token(self.eos_token_id),
-        }
-
-        rmap_alphabet[self.unknown_token_id] = 256
-        rmap_alphabet[self.bos_token_id] = 257
-        rmap_alphabet[self.eos_token_id] = 258
+        special_id_cursor = 256
+        if self.unknown_token_id is not None:
+            fmap_alphabet[special_id_cursor] = {
+                "vocab_index": self.unknown_token_id,
+                "piece": self.id2token(self.unknown_token_id),
+            }
+            rmap_alphabet[self.unknown_token_id] = special_id_cursor
+            special_id_cursor += 1
+        if self.bos_token_id is not None:
+            fmap_alphabet[special_id_cursor] = {
+                "vocab_index": self.bos_token_id,
+                "piece": self.id2token(self.bos_token_id),
+            }
+            rmap_alphabet[self.bos_token_id] = special_id_cursor
+            special_id_cursor += 1
+        if self.eos_token_id is not None:
+            fmap_alphabet[special_id_cursor] = {
+                "vocab_index": self.eos_token_id,
+                "piece": self.id2token(self.eos_token_id),
+            }
+            rmap_alphabet[self.eos_token_id] = special_id_cursor
+            special_id_cursor += 1
 
         # Map other special tokens
-        special_tokens_ids = 255 + 4
+        special_tokens_ids = special_id_cursor
         for i in range(self.vocab_size):
             if i in default_special_tokens:
                 continue
@@ -582,7 +718,7 @@ class ByteTokenizer(BaseTokenizer):
                     continue
 
                 piece = self.id2token(i)
-                b_piece = list(piece.encode("utf-8"))
+                b_piece = list(self.token_to_bytes(piece))
                 if b_piece[0] == byte_base10:
                     cover_tok.append(i)
 
